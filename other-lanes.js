@@ -11,9 +11,10 @@ const pkgs = ['lodash'];
 
 const prune_followup = (lane, observers, complete, downstream) => {
   console.log(
-    `Pruning unused followup "${lane.followup.name}" from tracking due to non-zero exit from ${lane.name}`
+    `Pruning unused followup "${lane.followup.name}" from tracking` +
+    ` due to non-zero exit from ${lane.name}`
   );
-  observers[lane.followup._id].stop();
+  observers[lane.followup._id]?.stop?.();
   delete observers[lane.followup._id];
   delete complete[lane.followup._id];
   _.remove(downstream, (followup) => {
@@ -29,7 +30,8 @@ const prune_followup = (lane, observers, complete, downstream) => {
 
 const prune_salvage_plan = (lane, observers, complete, downstream) => {
   console.log(
-    `Pruning unused salvage plan "${lane.salvage_plan.name}" from tracking due to successful exit from ${lane.name}`
+    `Pruning unused salvage plan "${lane.salvage_plan.name}" from tracking` +
+    ` due to successful exit from ${lane.name}`
   );
 
   observers[lane.salvage_plan._id]?.stop();
@@ -46,16 +48,26 @@ const prune_salvage_plan = (lane, observers, complete, downstream) => {
   }
 };
 
+const stop_observers = function (observers) {
+  _.each(observers, (handle) => handle?.stop?.());
+};
+
 const check_completion = function (
-  ref_lane, 
-  complete, 
-  targets, 
-  downstream, 
-  total_complete, 
-  exit_code, 
-  manifest
+  ref_lane,
+  complete,
+  targets,
+  downstream,
+  total_complete,
+  exit_code,
+  manifest,
+  observers,
+  run_state
 ) {
-  console.log('Checking completion for lane:', ref_lane.name);
+  if (run_state.ended) return true;
+  if (run_state.last_complete_count !== total_complete.count) {
+    run_state.last_complete_count = total_complete.count;
+    console.log('Checking completion for lane:', ref_lane.name);
+  }
   let all_shipments_successful = _.every(complete, function (value) {
     return value === 0;
   });
@@ -67,29 +79,35 @@ const check_completion = function (
 
   if (total_complete.count == total_length) {
     console.log('Ending shipment for lane:', ref_lane.name);
-    $H.end_shipment(ref_lane, exit_code, manifest);
+    run_state.ended = true;
+    stop_observers(observers);
+    H.end_shipment(ref_lane, exit_code, manifest);
   }
 
   return all_shipments_successful;
 };
 
-const collect_downstream = function (target_lane) {
+const collect_downstream = async function (target_lane) {
   let collected = [];
-  
+
   if (target_lane.followup) {
-    let followup_lane = Lanes.findOne(target_lane.followup._id);
+    let followup_lane = await Lanes.findOneAsync(target_lane.followup._id);
 
-    collected.push(followup_lane);
-
-    collected = collected.concat(collect_downstream(followup_lane));
+    if (followup_lane) {
+      collected.push(followup_lane);
+      collected = collected.concat(await collect_downstream(followup_lane));
+    }
   }
 
   if (target_lane.salvage_plan) {
-    let salvage_plan_lane = Lanes.findOne(target_lane.salvage_plan._id);
+    let salvage_plan_lane = await Lanes.findOneAsync(
+      target_lane.salvage_plan._id
+    );
 
-    collected.push(salvage_plan_lane);
-
-    collected = collected.concat(collect_downstream(salvage_plan_lane));
+    if (salvage_plan_lane) {
+      collected.push(salvage_plan_lane);
+      collected = collected.concat(await collect_downstream(salvage_plan_lane));
+    }
   }
 
   return _.uniqBy(collected, '_id');
@@ -108,38 +126,43 @@ const verify_lane_key = function (value, key) {
   return false;
 };
 
-const collect_target_lists = function (manifest, targets, downstream) {
-  _.each(manifest, function (value, key) {
+const collect_target_lists = async function (manifest, targets, downstream) {
+  for (const [key, value] of Object.entries(manifest)) {
     let target_lane;
 
     if ( verify_lane_key(value, key) ) {
-      target_lane = Lanes.findOne(key);
-      targets.push(target_lane);
+      target_lane = await Lanes.findOneAsync(key);
+      if (target_lane) {
+        targets.push(target_lane);
+      }
     }
 
     if (target_lane && manifest.follow_charter) {
-      downstream = downstream.concat(collect_downstream(target_lane));
+      downstream = downstream.concat(await collect_downstream(target_lane));
     }
-  });
+  }
   return { targets, downstream };
 };
 
-const check_shipment_status = function (
-  lane_id, 
-  ref_shipment, 
-  updated_shipment, 
-  observer, 
+const check_shipment_status = async function (
+  lane_id,
+  ref_shipment,
+  updated_shipment,
+  observer,
   total_complete,
   observers,
-  complete, 
-  targets, 
-  downstream, 
-  exit_code, 
+  complete,
+  targets,
+  downstream,
+  exit_code,
   manifest,
-  ref_lane
+  ref_lane,
+  run_state
 ) {
-  let lane = Lanes.findOne(lane_id);
-  
+  if (run_state.ended) return true;
+  let lane = await Lanes.findOneAsync(lane_id);
+  if (!lane) return false;
+
   if (
     updated_shipment.active == false &&
     (updated_shipment.exit_code == 0 || updated_shipment.exit_code) &&
@@ -158,12 +181,12 @@ const check_shipment_status = function (
       class="${link_classes}"
       href="${shipment_link}"
     >Lane "${
-      lane.name
-    }" exited with code: ${
-      updated_shipment.exit_code
-    }</a>`;
+  lane.name
+}" exited with code: ${
+  updated_shipment.exit_code
+}</a>`;
 
-    const date = new Date();
+    const date = new Date().toISOString().replace(/\./g, '_');
 
     switch (updated_shipment.exit_code) {
       case 0:
@@ -177,28 +200,41 @@ const check_shipment_status = function (
         }
         break;
     }
-    observer.stop();
+    if (observer && typeof observer.stop === 'function') observer.stop();
 
-    let { stdout } = Shipments.findOne(ref_shipment._id);
-    stdout[date] = stdout[date] ? `${stdout[date]}\n${result}` : result;
-    ref_shipment.stdout = stdout;
-    Shipments.update(ref_shipment._id, ref_shipment);
+    const shipment = await Shipments.findOneAsync(
+      { _id: ref_shipment._id },
+      { fields: { stdout: 1 } }
+    );
+    if (shipment) {
+      const stdout = shipment.stdout || {};
+      const previous = stdout[date];
+      const next = previous ? `${previous}\n${result}` : result;
+      await Shipments.updateAsync(
+        shipment._id,
+        { $set: { [`stdout.${date}`]: next } }
+      );
+    }
   }
 
   if (updated_shipment.exit_code) {
-    return $H.end_shipment(lane, updated_shipment.exit_code, manifest);
+    run_state.ended = true;
+    stop_observers(observers);
+    H.end_shipment(ref_lane, updated_shipment.exit_code, manifest);
+    return true;
   }
 
   return check_completion(
-    ref_lane, 
-    complete, 
-    targets, 
-    downstream, 
-    total_complete, 
-    exit_code, 
-    manifest
+    ref_lane,
+    complete,
+    targets,
+    downstream,
+    total_complete,
+    exit_code,
+    manifest,
+    observers,
+    run_state
   );
-
 };
 
 const observe_targets = function (
@@ -208,46 +244,56 @@ const observe_targets = function (
   observers,
   ref_shipment,
   total_complete,
-  complete,
   exit_code,
   manifest,
-  ref_lane
+  ref_lane,
+  start_date,
+  run_state
 ) {
   let the_observed = targets.concat(downstream);
 
   _.each(the_observed, function (observed) {
     complete[observed._id] = false;
 
-    const cursor = Shipments.find({ lane: observed._id });
-    observers[observed._id] = cursor.observe({
-      changed: function (updated_shipment) {
+    const cursor = Shipments.find({ lane: observed._id, start: start_date });
+    let handle;
+    handle = cursor.observeChanges({
+      changed: async function (id) {
+        // Fetch the full document when it changes
+        const updated_shipment = await Shipments.findOneAsync(id);
+        if (!updated_shipment) return;
+
         let lane_id = updated_shipment.lane;
-        check_shipment_status(
-          lane_id, 
+        await check_shipment_status(
+          lane_id,
           ref_shipment,
-          updated_shipment, 
-          observers[observed._id],
+          updated_shipment,
+          handle,
           total_complete,
           observers,
-          complete, 
-          targets, 
-          downstream, 
-          exit_code, 
+          complete,
+          targets,
+          downstream,
+          exit_code,
           manifest,
-          ref_lane
+          ref_lane,
+          run_state
         );
       },
     });
+    observers[observed._id] = handle;
   });
   return observers;
 };
 
-const start_shipments = (targets, start_date) => {
-  _.each(targets, (target_lane) => {
-    const harbor = Harbors.findOne(target_lane.type);
-    let target_manifest = harbor.lanes[target_lane._id].manifest;
-    $H.start_shipment(target_lane._id, target_manifest, start_date);
-  });
+const start_shipments = async (targets, start_date) => {
+  for (const target_lane of targets) {
+    const harbor = await Harbors.findOneAsync(target_lane.type);
+    if (harbor && harbor.lanes && harbor.lanes[target_lane._id]) {
+      let target_manifest = harbor.lanes[target_lane._id].manifest;
+      H.start_shipment(target_lane._id, target_manifest, start_date);
+    }
+  }
 };
 
 module.exports = {
@@ -262,10 +308,11 @@ module.exports = {
   start_shipments,
   next: () => (_ = require('lodash')),
 
-  render_input: function (values, rendered_lane) {
-    let lanes = Lanes.find({}, { sort: { name: 1 } }).fetch().map((lane) => {
-      if (rendered_lane && lane._id != rendered_lane._id) {
-        return `
+  render_input: async function (values, rendered_lane) {
+    let lanes = (await Lanes.find({}, { sort: { name: 1 } }).fetchAsync())
+      .map((lane) => {
+        if (rendered_lane && lane._id != rendered_lane._id) {
+          return `
           <li>
             <label>
               <input
@@ -277,9 +324,9 @@ module.exports = {
             </label>
           </li>
         `;
-      }
-      return ``;
-    }).join('');
+        }
+        return ``;
+      }).join('');
 
     if (! lanes.length) return '<p>(No other lanes found.)</p>';
 
@@ -299,33 +346,37 @@ module.exports = {
     `;
   },
 
-  render_work_preview: function (manifest) {
+  render_work_preview: async function (manifest) {
+    const lanePromises = Object.keys(manifest).map(async (key) => {
+      if (manifest[key] == 'on') {
+        const lane = await Lanes.findOneAsync(key);
+        if (lane) {
+          return `
+            <li>
+              <a
+                href="/lanes/${lane.name}/ship"
+                class="success button"
+              >${lane.name}</a>
+              <a
+                href="/lanes/${lane.name}/charter"
+                class="button"
+              >charter</a>
+            </li>
+          `;
+        }
+      }
+      return '';
+    });
+    const laneHtmls = await Promise.all(lanePromises);
+
     return `
       <p>This shipment will start shipments to the following lanes:</p>
       <ul class="other-lane-list">
-        ${Object.keys(manifest).map(key => {
-          let lane;
-          if (manifest[key] == 'on') lane = Lanes.findOne(key);
-          if (lane) {
-            return `
-              <li>
-                <a
-                  href="/lanes/${lane.name}/ship"
-                  class="success button"
-                >${lane.name}</a>
-                <a
-                  href="/lanes/${lane.name}/charter"
-                  class="button"
-                >charter</a>
-              </li>
-            `;
-          }
-          return '';
-        }).join('')}
+        ${laneHtmls.join('')}
       </ul>
       <p>Each of these lanes' charter will ${
-        manifest.follow_charter ? '' : '<em>not</em> '
-      }be tracked.</p>
+  manifest.follow_charter ? '' : '<em>not</em> '
+}be tracked.</p>
     `;
   },
 
@@ -344,35 +395,37 @@ module.exports = {
     return false;
   },
 
-  work: function (ref_lane, manifest) {
+  work: async function (ref_lane, manifest) {
 
-    let ref_shipment = Shipments.findOne(manifest.shipment_id);
+    let ref_shipment = await Shipments.findOneAsync(manifest.shipment_id);
     let total_complete = { count: 0 };
     let complete = {};
     let observers = {};
     let targets = [];
     let downstream = [];
     let exit_code = 1;
-    const start_date = manifest.shipment_start_date;
+    const start_date = ref_shipment?.start || manifest.shipment_start_date;
+    const run_state = { ended: false };
 
-    const lists = collect_target_lists(manifest, targets, downstream);
+    const lists = await collect_target_lists(manifest, targets, downstream);
     targets = lists.targets;
     downstream = lists.downstream;
 
-    observers = observe_targets(
+    observe_targets(
       targets,
       downstream,
       complete,
       observers,
       ref_shipment,
       total_complete,
-      complete,
       exit_code,
       manifest,
-      ref_lane
+      ref_lane,
+      start_date,
+      run_state
     );
 
-    start_shipments(targets, start_date);
+    await start_shipments(targets, start_date);
 
     return manifest;
   },

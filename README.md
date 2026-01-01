@@ -1,9 +1,28 @@
 # harbormaster-other-lanes
 
-A Harbor for executing other Lanes.
+A Harbor for starting other Lanes and aggregating their results into this Lane.
 
-![](https://github.com/strictlyskyler/harbormaster-other-lanes/raw/develop/other-lanes.png)
+## Screenshots
 
-This harbor allows you to specify other lanes which it will track, and report their status as its own.  For example, if configured to ship to `lane1` and `lane2`, this harbor will succeed if both `lane1` and `lane2` also succeed.  If either fail, this harbor will report as a failure.
+![Edit lane](edit-page.png)
 
-If the option to follow Charters is checked, the result if this lane's shipment will be dependent not only upon the lanes selected, but their downstream followups and salvage plans as well.
+![Ship lane](ship-page.png)
+
+## How it works
+
+- **Select targets**: Choose lanes on the Edit page (checkboxes). Optionally enable
+  **Follow Charter** to include each target lane's downstream followups/salvage
+  plans.
+- **Start shipments**: On `work()`, it starts shipments for the selected lanes,
+  using the same `start` timestamp so each run is tracked independently.
+- **Track completion**: It observes the target lanes' shipments for that `start`
+  value, then ends this lane's shipment once everything has finished.
+- **Exit code**: `0` only if every tracked shipment exits `0`; otherwise non-zero.
+
+## ESLint
+
+```bash
+npm run lint
+npm run lint:fix
+npm test
+```
